@@ -8,13 +8,30 @@ on:
         required: true
         type: string
       project_type:
-        description: "node | python | rust | springboot | static"
+        description: "node | python | rust | springboot | static | docker"
         required: true
         type: string
       remote_path:
         description: "Chemin du projet sur le VPS, ex: /home/lucas/apps/mon-projet"
         required: true
         type: string
+      # Les 3 inputs suivants ne servent qu'au type "docker" (optionnels,
+      # les autres projets n'ont rien à changer dans leur deploy.yml).
+      compose_files:
+        description: "docker : fichiers compose utilisés sur le VPS, séparés par des espaces"
+        required: false
+        type: string
+        default: "docker-compose.yaml"
+      test_service:
+        description: "docker : service compose lancé sur le runner avant le déploiement (vide = pas de tests)"
+        required: false
+        type: string
+        default: ""
+      health_url:
+        description: "docker : URL appelée depuis le VPS après le déploiement, doit répondre 2xx (vide = pas de check)"
+        required: false
+        type: string
+        default: ""
     secrets:
       VPS_HOST:
         required: true
@@ -72,6 +89,21 @@ jobs:
       - name: Build Spring Boot
         if: inputs.project_type == 'springboot'
         run: ./mvnw clean package -DskipTests=false
+
+      # Docker : les tests tournent ICI, sur le runner, dans le service compose
+      # "test_service" avec sa base jetable. Un test qui échoue arrête le job,
+      # donc rien n'est déployé. L'image de prod, elle, est buildée sur le VPS
+      # (même principe que "node" : on build là où ça tourne).
+      - name: Lancer les tests Docker sur le runner
+        if: inputs.project_type == 'docker' && inputs.test_service != ''
+        run: |
+          # Le .env n'est pas versionné : le modèle suffit pour une base de test jetable.
+          if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi
+          docker compose run --rm --build ${{ inputs.test_service }}
+
+      - name: Nettoyer les conteneurs de test (même si les tests ont échoué)
+        if: always() && inputs.project_type == 'docker' && inputs.test_service != ''
+        run: docker compose down -v --remove-orphans
 
       # Python : pas de build à proprement parler - le venv et les
       # dépendances sont créés/installés côté VPS plus bas (voir les étapes
@@ -131,14 +163,45 @@ jobs:
         # de toute façon pas besoin pour tourner, elles ne font qu'occuper
         # de la place sans risque.
 
-      - name: Redémarrer le service (sauf static, qui n'a pas de process)
-        if: inputs.project_type != 'static'
+      - name: Redémarrer le service (sauf static, qui n'a pas de process, et docker)
+        if: inputs.project_type != 'static' && inputs.project_type != 'docker'
         run: |
           ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} \
             "sudo systemctl restart ${{ inputs.project_name }}"
 
-      - name: Vérifier que le service tourne bien (sauf static)
-        if: inputs.project_type != 'static'
+      - name: Vérifier que le service tourne bien (sauf static et docker)
+        if: inputs.project_type != 'static' && inputs.project_type != 'docker'
         run: |
           ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} \
             "systemctl is-active --quiet ${{ inputs.project_name }}"
+
+      # Docker : pas de systemd, c'est Docker qui relance les conteneurs
+      # (restart: unless-stopped, y compris au reboot du VPS).
+      # -p fixe le nom du projet compose quel que soit le nom du dossier.
+      # Jamais de "down -v" ici : ça supprimerait les volumes.
+      - name: Builder et (re)lancer les conteneurs sur le VPS
+        if: inputs.project_type == 'docker'
+        run: |
+          FILES=""
+          for f in ${{ inputs.compose_files }}; do FILES="$FILES -f $f"; done
+          ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} \
+            "cd ${{ inputs.remote_path }} && \
+             docker compose -p ${{ inputs.project_name }} $FILES up -d --build --remove-orphans && \
+             docker image prune -f"
+        # image prune : chaque build laisse l'ancienne image sans tag
+        # ("dangling") ; sans ce nettoyage, le disque du VPS se remplit.
+
+      - name: Vérifier que l'application répond (health check)
+        if: inputs.project_type == 'docker' && inputs.health_url != ''
+        run: |
+          FILES=""
+          for f in ${{ inputs.compose_files }}; do FILES="$FILES -f $f"; done
+          # Spring Boot met plusieurs secondes à démarrer : on réessaie pendant 2 min.
+          ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} "
+            for i in \$(seq 1 40); do
+              curl -fsS ${{ inputs.health_url }} && echo && exit 0
+              sleep 3
+            done
+            echo 'Health check KO, derniers logs :'
+            cd ${{ inputs.remote_path }} && docker compose -p ${{ inputs.project_name }} $FILES logs --tail 100
+            exit 1"
