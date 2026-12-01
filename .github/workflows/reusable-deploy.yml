@@ -44,20 +44,27 @@ on:
         required: true
       VPS_SSH_KEY:
         required: true
+      # Ligne(s) known_hosts du VPS (sortie de "ssh-keygen -F <ip>" sur une
+      # machine qui s'y est déjà connectée). Optionnel le temps que tous les
+      # projets l'ajoutent : sans lui, repli sur ssh-keyscan avec un warning.
+      VPS_KNOWN_HOSTS:
+        required: false
 
+# Actions épinglées sur un sha de commit (un tag peut être déplacé vers un
+# autre code, un sha non). Le commentaire donne la version.
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout du code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # --- Build, selon la stack ---
 
       - name: Setup Node
         if: inputs.project_type == 'static'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "20"
 
@@ -74,11 +81,11 @@ jobs:
           npm ci
           npm run build
 
+      # actions-rs/toolchain est archivé (plus maintenu, runtime Node 12) :
+      # rustup est déjà installé sur les runners GitHub, on l'utilise directement.
       - name: Setup Rust
         if: inputs.project_type == 'rust'
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
+        run: rustup toolchain install stable --profile minimal && rustup default stable
 
       - name: Build Rust
         if: inputs.project_type == 'rust'
@@ -86,7 +93,7 @@ jobs:
 
       - name: Setup Java
         if: inputs.project_type == 'springboot'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: "21"
@@ -117,12 +124,25 @@ jobs:
       # --- Déploiement ---
 
       - name: Ajouter la clé SSH
-        uses: webfactory/ssh-agent@v0.9.0
+        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
         with:
           ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
 
+      # ssh-keyscan fait confiance à la clé que le serveur annonce au moment
+      # du scan : quelqu'un qui intercepte la connexion (DNS, réseau) annonce
+      # la sienne et reçoit tout le déploiement. Avec VPS_KNOWN_HOSTS, la clé
+      # attendue est connue d'avance et ssh refuse toute autre clé.
       - name: Ajouter le VPS aux hôtes connus
-        run: ssh-keyscan -H ${{ secrets.VPS_HOST }} >> ~/.ssh/known_hosts
+        env:
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          if [ -n "$KNOWN_HOSTS" ]; then
+            printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else
+            echo "::warning::Secret VPS_KNOWN_HOSTS absent : repli sur ssh-keyscan (clé du VPS non vérifiée)"
+            ssh-keyscan -H ${{ secrets.VPS_HOST }} >> ~/.ssh/known_hosts
+          fi
 
       - name: Synchroniser un site statique (seul le dossier "out" part sur le VPS)
         if: inputs.project_type == 'static'
