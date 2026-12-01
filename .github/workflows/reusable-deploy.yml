@@ -15,7 +15,7 @@ on:
         description: "Chemin du projet sur le VPS, ex: /home/lucas/apps/mon-projet"
         required: true
         type: string
-      # Les 3 inputs suivants ne servent qu'au type "docker" (optionnels,
+      # Les 4 inputs suivants ne servent qu'au type "docker" (optionnels,
       # les autres projets n'ont rien à changer dans leur deploy.yml).
       compose_files:
         description: "docker : fichiers compose utilisés sur le VPS, séparés par des espaces"
@@ -29,6 +29,11 @@ on:
         default: ""
       health_url:
         description: "docker : URL appelée depuis le VPS après le déploiement, doit répondre 2xx (vide = pas de check)"
+        required: false
+        type: string
+        default: ""
+      image_tag:
+        description: "docker : tag de l'image déjà poussée sur un registre (ex: sha du commit), exporté en IMAGE_TAG sur le VPS. Vide = l'image est buildée sur le VPS"
         required: false
         type: string
         default: ""
@@ -180,7 +185,7 @@ jobs:
       # -p fixe le nom du projet compose quel que soit le nom du dossier.
       # Jamais de "down -v" ici : ça supprimerait les volumes.
       - name: Builder et (re)lancer les conteneurs sur le VPS
-        if: inputs.project_type == 'docker'
+        if: inputs.project_type == 'docker' && inputs.image_tag == ''
         run: |
           FILES=""
           for f in ${{ inputs.compose_files }}; do FILES="$FILES -f $f"; done
@@ -191,13 +196,59 @@ jobs:
         # image prune : chaque build laisse l'ancienne image sans tag
         # ("dangling") ; sans ce nettoyage, le disque du VPS se remplit.
 
+      # Docker avec image_tag : l'image a été buildée et poussée par la CI,
+      # le VPS ne fait que la télécharger (pull) et la lancer. Le fichier
+      # compose de prod doit utiliser ${IMAGE_TAG} dans son "image:".
+      #
+      # Le package ghcr est privé : le VPS se connecte avec le GITHUB_TOKEN
+      # de ce run (le job appelant doit avoir "packages: read"). Le jeton
+      # passe par stdin (jamais dans la ligne de commande, visible dans ps),
+      # expire à la fin du job, et "docker logout" l'efface du VPS même si
+      # le pull échoue (trap EXIT).
+      - name: Télécharger l'image et (re)lancer les conteneurs sur le VPS
+        if: inputs.project_type == 'docker' && inputs.image_tag != ''
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FILES=""
+          for f in ${{ inputs.compose_files }}; do FILES="$FILES -f $f"; done
+          printf '%s' "$GHCR_TOKEN" | ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} "
+            set -e
+            cd ${{ inputs.remote_path }}
+            export IMAGE_TAG=${{ inputs.image_tag }}
+            docker login ghcr.io -u ${{ github.actor }} --password-stdin
+            trap 'docker logout ghcr.io >/dev/null' EXIT
+            docker compose -p ${{ inputs.project_name }} $FILES pull
+            docker compose -p ${{ inputs.project_name }} $FILES up -d --remove-orphans"
+
+      # Chaque déploiement laisse l'image du sha précédent, toujours taguée :
+      # "image prune -f" ne la voit pas (elle n'est pas "dangling"). On
+      # supprime donc les autres tags des images du projet qui viennent d'un
+      # registre (nom avec un "/"), sauf celui qui tourne. Pour un rollback,
+      # l'ancienne image est re-téléchargée depuis le registre.
+      - name: Supprimer les anciennes images du projet sur le VPS
+        if: inputs.project_type == 'docker' && inputs.image_tag != ''
+        run: |
+          FILES=""
+          for f in ${{ inputs.compose_files }}; do FILES="$FILES -f $f"; done
+          ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} "
+            cd ${{ inputs.remote_path }} && export IMAGE_TAG=${{ inputs.image_tag }}
+            for img in \$(docker compose -p ${{ inputs.project_name }} $FILES config --images | grep /); do
+              docker images \"\${img%:*}\" --format '{{.Repository}}:{{.Tag}}' \
+                | grep -vxF \"\$img\" \
+                | xargs -r docker rmi || true
+            done"
+
       - name: Vérifier que l'application répond (health check)
         if: inputs.project_type == 'docker' && inputs.health_url != ''
         run: |
           FILES=""
           for f in ${{ inputs.compose_files }}; do FILES="$FILES -f $f"; done
           # Spring Boot met plusieurs secondes à démarrer : on réessaie pendant 2 min.
+          # IMAGE_TAG est nécessaire aussi ici : sans lui, compose refuse de lire
+          # le fichier de prod et les logs ne s'affichent pas.
           ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} "
+            export IMAGE_TAG=${{ inputs.image_tag }}
             for i in \$(seq 1 40); do
               curl -fsS ${{ inputs.health_url }} && echo && exit 0
               sleep 3
